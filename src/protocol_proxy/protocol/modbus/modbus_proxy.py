@@ -119,7 +119,8 @@ class ModbusProxy(AsyncioProtocolProxy):
         if transport == 'serial':
             return transport, str(message.get('device_address') or message.get('bind_host') or ''), None
         port = message.get('port')
-        return transport, str(message.get('bind_host', '0.0.0.0')), None if port in (None, '') else int(port)
+        # No default bind address: serving master-writable registers on every interface (0.0.0.0) has to be asked for.
+        return transport, str(message.get('bind_host') or ''), None if port in (None, '') else int(port)
 
     async def _register_served(self, remote_id: UUID, message: dict):
         """Serve a Modbus unit (role ``slave``). Payload: ``transport_protocol`` (tcp, udp, tls or serial; tcp by
