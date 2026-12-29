@@ -149,6 +149,34 @@ class TestRegisterSpec:
         with pytest.raises(ValueError, match='not a boolean'):
             RegisterSpec(1, 'bool').encode('maybe', bit_table=True)
 
+    def test_encode_refuses_values_outside_the_type_with_a_value_error(self):
+        for data_type, value in (('uint16', -1), ('uint16', 70000), ('int16', 40000), ('uint32', -52.75)):
+            with pytest.raises(ValueError, match='does not fit'):
+                RegisterSpec(1, data_type).encode(value, bit_table=False)
+        with pytest.raises(ValueError, match='cannot be written'):
+            RegisterSpec(1, 'uint16').encode(float('nan'), bit_table=False)
+        assert RegisterSpec(1, 'int16').encode(-48.3, bit_table=False) == [65488]           # rounded to -48
+        assert RegisterSpec(1, '>f').encode(1.5, bit_table=False) == [0x3fc0, 0]             # floats stay floats
+
+    def test_integer_registers_round_halves_away_from_zero(self):
+        int16 = RegisterSpec(1, 'int16')
+        for value, expected in ((0.5, 1), (1.5, 2), (2.5, 3), (-2.5, -3), (-0.5, -1), (0.49999999999999994, 0),
+                                (4617.4, 4617)):
+            assert int16.encode(value, bit_table=False) == [expected & 0xffff], value
+
+    def test_text_for_an_integer_register_is_read_as_a_number(self):
+        uint16 = RegisterSpec(1, 'uint16')
+        for text, expected in (('7', 7), (' 0x10 ', 16), ('4617.6', 4618), ('2.5', 3), ('1e3', 1000), ('007', 7)):
+            assert uint16.encode(text, bit_table=False) == [expected], text
+        assert uint16.encode(4617.6, bit_table=False) == uint16.encode('4617.6', bit_table=False)
+        with pytest.raises(ValueError, match='is not a number'):
+            uint16.encode('seventy', bit_table=False)
+        with pytest.raises(ValueError, match='does not fit'):
+            uint16.encode('-0.6', bit_table=False)                                       # rounds to -1
+        with pytest.raises(ValueError, match='cannot be written'):
+            uint16.encode('nan', bit_table=False)
+        assert RegisterSpec(1, '>f').encode('1.5', bit_table=False) == [0x3fc0, 0]
+
     def test_pads_cannot_be_decoded_or_encoded(self):
         pad = RegisterSpec(0, PAD, 2)
         assert pad.is_pad
@@ -315,3 +343,21 @@ class TestPlanRanges:
 
     def test_query_block_end(self):
         assert QueryBlock(10, 5, (0,)).end == 14
+
+
+def test_array_spelling_is_an_alias_of_the_struct_form():
+    from protocol_proxy.protocol.modbus.registers import parse_type_spec
+    assert parse_type_spec('array(int16, 4)') == parse_type_spec('4h') == parse_type_spec('int16[4]')
+    assert parse_type_spec('ARRAY(uint16,2)')[1] == 2
+
+
+def test_single_register_boolean():
+    from protocol_proxy.protocol.modbus.registers import RegisterSpec, DATATYPE
+    spec = RegisterSpec(10, 'bool')
+    assert spec.boolean and spec.count == 1 and spec.decode([0], False) is False and spec.decode([7], False) is True
+    assert spec.encode(True, False) == [1] and spec.encode('false', False) == [0]
+    assert RegisterSpec(3, 'bool').decode([True], True) is True                 # coil tables unchanged
+    assert len(RegisterSpec(10, 'bits').decode([1], False)) == 16              # a bit field stays a list
+    assert len(RegisterSpec(10, 'bits[2]').decode([1, 2], False)) == 32
+    assert RegisterSpec(10, DATATYPE.BITS, 1, boolean=True).decode([2], False) is True   # as the interface declares it
+    assert not RegisterSpec(10, DATATYPE.BITS, 1).boolean and not RegisterSpec(10, 'bool[2]').boolean

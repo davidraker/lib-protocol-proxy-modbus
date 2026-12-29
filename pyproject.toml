@@ -32,7 +32,7 @@ ignore_missing_imports = true
 
 [tool.poetry]
 name = "protocol-proxy-modbus"
-version = "2.0.0rc0"
+version = "2.0.0rc1"
 description = "A Modbus Protocol Proxy implementation."
 authors = ["The VOLTTRON Development Team <volttron@pnnl.gov>"]
 license = "Apache-2.0"
@@ -50,14 +50,21 @@ classifiers = [
     "License :: OSI Approved :: Apache Software License"
 ]
 
+[tool.poetry.plugins."protocol_proxy.manifests"]
+modbus = "protocol_proxy.protocol.modbus:proxy.toml"
+
 [tool.poetry.dependencies]
 python = ">=3.10,<4.0"
-pymodbus = ">=3.13,<4.0"
-protocol-proxy = ">=2.0.0rc3"
+# A minor pymodbus release can remove documented keywords (3.16 dropped allow_multiple_devices), so each minor
+# bump is a deliberate step (see PYMODBUS_UPGRADE_PLAN.md); tested against 3.16.2. Capped below the next minor so
+# that step is never taken by an install: 3.17 renamed pymodbus.pdu.ModbusPDU to ModbusPdu.
+pymodbus = { version = ">=3.16,<3.17", extras = ["serial"] }  # serial devices and served serial lines need pyserial
+protocol-proxy = ">=2.0.0rc4"
 psutil = ">=5.9.0,<8.0.0"
 
 [tool.poetry.group.dev.dependencies]
 pytest = "^8.0.0"
+pytest-asyncio = ">=0.23"
 
 [tool.poetry.group.documentation.dependencies]
 Sphinx = "^4.5.0"
@@ -76,3 +83,6 @@ ignore_patterns = [
     "dist/**",
     "docs/**"
 ]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
