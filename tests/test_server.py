@@ -378,6 +378,8 @@ async def test_proxy_serves_and_closes_units():
     reply = await call(proxy.register_device_endpoint, {'role': 'slave', 'transport_protocol': 'serial', 'unit_id': 1, 'tables': {}},
                        remote=uuid4())
     assert 'device_address' in reply['error']['device']
+    reply = await call(proxy.register_device_endpoint, {'role': 'slave', 'port': 0, 'unit_id': 1, 'tables': {}}, remote=uuid4())
+    assert 'bind_host' in reply['error']['device'] and len(proxy.listeners) == 1, 'no default bind address'
     reply = await call(proxy.read_points_endpoint, {'topics': ['s/Temp']}, remote=uuid4())
     assert 'No served unit' in reply['error']['device']
     # Closing one unit keeps the listener; closing the last stops it.
