@@ -96,6 +96,12 @@ async def master(listener):
         client.close()
 
 
+async def reconnect(client):
+    """A listener restart drops every connection, but the client may not have seen the close yet: start a new one."""
+    client.close()
+    assert await client.connect()
+
+
 def test_served_point_defaults_and_rejections():
     p = ServedPoint.from_dict('holding', {'topic': 't', 'address': 10, 'data_type': 'float'})
     assert p.remote_writable and p.spec.count == 2 and p.initial_value is None
@@ -193,7 +199,7 @@ async def test_several_units_share_one_listener(listener, master):
     second = served_unit(2, SECOND_UNIT)
     listener.add_unit(second)
     await listener.start()                                                # rebuilt with both units; unit 7 keeps its values
-    assert master.connected or await master.connect()
+    await reconnect(master)
     r = await master.read_holding_registers(1010, count=1, device_id=2)
     assert r.registers == [9]
     r = await master.read_holding_registers(1010, count=1, device_id=7)
@@ -203,6 +209,7 @@ async def test_several_units_share_one_listener(listener, master):
     assert listener.units[7].pushes.latest('u2/Mode') is None             # pushed to the unit that owns the point
     assert listener.remove_unit(2) is second
     await listener.start()
+    await reconnect(master)
     r = await master.read_holding_registers(1010, count=1, device_id=2)
     assert r.isError()                                                    # gone: the sentinel answers
 
