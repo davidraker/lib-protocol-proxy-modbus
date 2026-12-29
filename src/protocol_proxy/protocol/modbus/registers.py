@@ -12,8 +12,10 @@ from __future__ import annotations
 
 import logging
 import re
+import struct
 
 from bisect import bisect_left, bisect_right, insort
+from decimal import Decimal, ROUND_HALF_UP
 from enum import Enum
 from typing import Any, Iterable, Iterator, Literal, NamedTuple, Sequence
 
@@ -210,7 +212,9 @@ class RegisterSpec:
         """Encode a Python value into the registers (or coil bits) for this spec.
 
         Strings are converted to the type the data type needs ('7' -> 7, '1.5' -> 1.5, 'true' -> True), since
-        callers such as command-line tools deliver values as text.
+        callers such as command-line tools deliver values as text. A fractional number for an integer data type, given
+        as a number or as text, is rounded to the nearest integer, halves away from zero. A value outside the data
+        type's range raises ValueError.
         """
         if self.is_pad:
             raise ValueError(f"Pad registers at {self.address} cannot be written.")
@@ -231,11 +235,38 @@ class RegisterSpec:
         else:
             if self.data_type is DATATYPE.BITS and not isinstance(value, list):
                 value = list(value)
-            registers = ModbusClientMixin.convert_to_registers(value, self.data_type, self.word_order)
+            value = self._integral(value)
+            try:
+                registers = ModbusClientMixin.convert_to_registers(value, self.data_type, self.word_order)
+            except struct.error as e:
+                # Out of the type's range (a negative number for an unsigned register, say): a ValueError like the
+                # other refusals, so a caller writing several points refuses this one and writes the rest.
+                raise ValueError(f"Value {value!r} does not fit the {self.data_type.name} register at"
+                                 f" {self.address}: {e}") from e
         if len(registers) != self.count:
             raise ValueError(f"Value {value!r} encodes to {len(registers)} registers,"
                              f" but address {self.address} holds {self.count}")
         return swap_bytes(registers) if self.byte_swap else registers
+
+    #: The integer data types: a float written to one of these is rounded to the nearest integer, halves away from
+    #: zero (2.5 -> 3, -2.5 -> -3; Python's round() would give 2 and -2). A value scaled for the register (a SunSpec
+    #: scale factor, a DNP3-to-Modbus conversion) is rarely a whole number of counts, and the register can hold only
+    #: the nearest one.
+    _INTEGER_TYPES = frozenset(name for name in ('INT16', 'UINT16', 'INT32', 'UINT32', 'INT64', 'UINT64')
+                               if hasattr(DATATYPE, name))
+
+    def _integral(self, value: Any) -> Any:
+        if self.data_type.name not in self._INTEGER_TYPES:
+            return value
+        if isinstance(value, float):
+            if value != value or value in (float('inf'), float('-inf')):
+                raise ValueError(f"Value {value!r} cannot be written to the {self.data_type.name} register at {self.address}")
+            # Decimal(value) is the float's exact value, so a float just below .5 still rounds down (floor(x + 0.5)
+            # would round 0.49999999999999994 up).
+            return int(Decimal(value).quantize(Decimal(1), rounding=ROUND_HALF_UP))
+        if isinstance(value, list):
+            return [self._integral(v) for v in value]
+        return value
 
     def _coerce(self, value: Any, bit_table: bool) -> Any:
         if isinstance(value, (list, tuple)):
@@ -251,7 +282,15 @@ class RegisterSpec:
             raise ValueError(f"{value!r} is not a boolean")
         if self.data_type in (DATATYPE.FLOAT32, DATATYPE.FLOAT64):
             return float(text)
-        return int(text, 0)
+        try:
+            return int(text, 0)                 # '7', '-3', '0x10'
+        except ValueError:
+            if self.data_type.name not in self._INTEGER_TYPES:
+                raise
+        try:
+            return float(text)                  # '4617.6': encode rounds it like the number 4617.6
+        except ValueError:
+            raise ValueError(f"{value!r} is not a number") from None
 
     def __repr__(self) -> str:
         return (f"RegisterSpec({self.address}, {self.data_type.name}, count={self.count},"

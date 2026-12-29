@@ -340,6 +340,22 @@ class TestWrite:
         assert 'Pad registers' in result['errors'][2]
         assert device.calls == []                             # nothing reached the device
 
+    def test_a_value_out_of_range_is_refused_alone(self, configured_client, device):
+        # A negative number for an unsigned register used to raise struct.error out of the loop and fail the whole
+        # request, the points that fit included.
+        result = run(configured_client.write([(1010, None, -1), (1201, None, 7)], encode=True))
+        assert result['results'][0] is None and 'does not fit the UINT16 register at 1010' in result['errors'][0]
+        assert result['errors'][1] is None and device.registers[1201] == 7
+
+    def test_a_fractional_value_for_an_integer_register_is_rounded(self, configured_client, device):
+        result = run(configured_client.write([(1010, None, 4617.6), (1100, None, -48.3)], encode=True))
+        assert result['errors'] == [None, None] and device.registers[1010] == 4618
+
+    def test_fractional_text_for_an_integer_register_is_rounded_like_the_number(self, configured_client, device):
+        result = run(configured_client.write([(1010, None, '4617.5'), (1201, None, 'many')], encode=True))
+        assert result['errors'][0] is None and device.registers[1010] == 4618
+        assert 'is not a number' in result['errors'][1]
+
     def test_encoded_coil_write(self, configured_client, device):
         result = run(configured_client.write([(5, None, [True, False])], register_map='coil', encode=True, write_mode='multiple'))
         assert result == {'results': [{'address': 5, 'count': 2}], 'errors': [None]}

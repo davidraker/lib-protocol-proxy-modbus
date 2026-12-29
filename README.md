@@ -80,6 +80,10 @@ A `tables` block maps a table name to a list of register specifications:
 - **Data types** may be spelled as pymodbus names (`UINT16`, `FLOAT32`, `STRING`, `BITS`), as the names used by the
   modbus_tk driver (`float`, `uint16`, `string[8]`, `bool`), or as struct format strings (`>f`, `4H`, `8s`). Each
   specification may also carry `count`, `word_order` (`big` or `little`), and `string_encoding`.
+- **Written values** are converted to the point's data type, whether they arrive as numbers or as text (`"7"`,
+  `"0x10"`, `"1.5"`, `"true"`). A fractional value for an integer type is rounded to the nearest integer, halves away
+  from zero (`2.5` -> 3, `-2.5` -> -3). A value outside the type's range (`-1` for `uint16`) or one that is not a number
+  is refused for that point alone; the other points in the same write are still written.
 - **Pads** are registers that are read but never decoded or returned. Two points separated by a pad are fetched in one
   request. `max_gap` lets the proxy read through short unconfigured gaps as well.
 
