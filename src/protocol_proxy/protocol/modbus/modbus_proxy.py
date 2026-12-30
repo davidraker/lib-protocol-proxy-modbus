@@ -50,6 +50,9 @@ class ModbusProxy(AsyncioProtocolProxy):
         # share one client when they sit behind the same gateway connection. A served unit's key is its listener's
         # ('served:...').
         self.remotes: dict[UUID, tuple[str, int]] = {}
+        # The settings each device connection was opened with, by client key: a later registration of another unit on
+        # the same connection with different ones is warned about (one connection has one timeout).
+        self.client_options: dict[str, dict] = {}
         self._background: set[asyncio.Task] = set()        # tasks in flight, held so none is collected early
 
         for name in ('REGISTER_REMOTE', 'REGISTER_DEVICE'):
@@ -98,9 +101,14 @@ class ModbusProxy(AsyncioProtocolProxy):
         tables = message.pop('tables', None)
         configure_args = {k: message.pop(k) for k in ('unit_id', 'max_gap', 'clear_others') if k in message}
         try:
+            unit_id = int(configure_args.get('unit_id', 1))
+            options = {k: v for k, v in message.items() if k != 'remote_id'}
             if client_key not in self.clients:
                 self.clients[client_key] = await ModbusClient.create(device_address, transport_protocol, **message)
-            self.remotes[remote_id] = (client_key, int(configure_args.get('unit_id', 1)))
+                self.client_options[client_key] = options
+            else:
+                self._warn_settings_differ(client_key, unit_id, options, self.client_options.get(client_key, {}))
+            self._claim(remote_id, (client_key, unit_id))
             results = {'client': client_key}
             if tables is not None:
                 results.update(self.clients[client_key].configure_registers(tables, **configure_args))
@@ -137,11 +145,14 @@ class ModbusProxy(AsyncioProtocolProxy):
             unit_id = int(message.get('unit_id', 1))
             listener = self.listeners.get(key)
             fresh_listener = listener is None
+            settings = {k: message[k] for k in self.LISTENER_FIELDS if message.get(k) not in (None, '')}
             if fresh_listener:
                 if not address:
                     raise ValueError('A served Modbus unit needs bind_host (tcp, udp, tls) or device_address (serial).')
-                settings = {k: message[k] for k in self.LISTENER_FIELDS if message.get(k) not in (None, '')}
                 listener = ModbusListener(transport, address, port, **settings)
+                listener.settings = settings
+            else:
+                self._warn_settings_differ(key, unit_id, settings, getattr(listener, 'settings', {}))
             unit = listener.units.get(unit_id)
             fresh_unit = unit is None
             if fresh_unit:
@@ -164,7 +175,7 @@ class ModbusProxy(AsyncioProtocolProxy):
                         _log.warning(f'Unable to restart the listener without the failed unit: {restart_error}')
             return serialize({'results': {}, 'errors': {'device': str(e)}})
         self.listeners[key] = listener
-        self.remotes[remote_id] = (key, unit_id)
+        self._claim(remote_id, (key, unit_id))
         task = self.loop.create_task(unit.push_all())     # the platform gets everything the unit holds
         self._background.add(task)
         task.add_done_callback(self._background.discard)
@@ -208,6 +219,32 @@ class ModbusProxy(AsyncioProtocolProxy):
         results, errors = await served.write(message.get('values') or {})
         return serialize({'results': results, 'errors': errors})
 
+    def _claim(self, remote_id: UUID, registered: tuple[str, int]) -> None:
+        """Route ``registered`` (a connection or listener key and a unit id) to ``remote_id``. Another remote id that
+        held it is dropped: the caller registered again (a driver restart gives each interface a new id), and a later
+        request or CLOSE_REMOTE under the old id must not reach the unit."""
+        for other, held in list(self.remotes.items()):
+            if held == registered and other != remote_id:
+                del self.remotes[other]
+                _log.info(f'{registered[0]} unit {registered[1]}: registered again under remote {remote_id};'
+                          f' remote {other} no longer reaches it.')
+        self.remotes[remote_id] = registered
+
+    def _warn_settings_differ(self, key: str, unit_id: int, given: dict, held: dict) -> None:
+        """Warn when a unit registers on an existing connection or listener with settings it was not opened with. The
+        connection keeps its settings: the units on it share them."""
+        differing = sorted(k for k in given.keys() | held.keys() if given.get(k) != held.get(k))
+        if not differing:
+            return
+        others = sorted({u for k, u in self.remotes.values() if k == key and u != unit_id})
+        shown = ', '.join(f'{k}={given.get(k)!r} (in use: {held.get(k)!r})' for k in differing)
+        if others:
+            _log.warning(f'{key}: unit {unit_id} registers with {shown}. The connection, shared with units {others},'
+                         f' keeps the settings it was opened with; configure every unit on it alike.')
+        else:
+            _log.warning(f'{key}: unit {unit_id} registers again with {shown}. The connection keeps the settings it was'
+                         f' opened with until it is closed.')
+
     async def stop(self):
         """Close every device connection and served listener before the IPC stops, so nothing is left for the
         interpreter to reclaim with a ResourceWarning."""
@@ -217,6 +254,7 @@ class ModbusProxy(AsyncioProtocolProxy):
             except Exception as e:  # pragma: no cover
                 _log.debug(f'Error closing a Modbus client on stop: {e}')
         self.clients.clear()
+        self.client_options.clear()
         for listener in list(self.listeners.values()):
             try:
                 await listener.stop()
@@ -228,9 +266,15 @@ class ModbusProxy(AsyncioProtocolProxy):
 
     @callback
     async def close_remote_endpoint(self, headers, raw_message: bytes):
-        """Stop serving the caller's unit; the listener stays up for other units and stops with its last one."""
+        """Forget the caller's unit. A served unit stops being served; the listener stays up for other units and stops
+        with its last one. A device connection is closed when no other remote uses it."""
         remote_id = getattr(headers, 'remote_id', None)
         registered = self.remotes.pop(remote_id, None) if remote_id else None
+        if registered and registered[0] in self.clients:
+            if not any(k == registered[0] for k, _ in self.remotes.values()):
+                self.clients.pop(registered[0]).close()
+                self.client_options.pop(registered[0], None)
+            return serialize({'results': {'closed': True}, 'errors': {}})
         listener = self.listeners.get(registered[0]) if registered else None
         unit = listener.remove_unit(registered[1]) if listener is not None else None
         if unit is not None:

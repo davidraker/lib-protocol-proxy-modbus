@@ -409,3 +409,33 @@ async def test_a_push_after_a_master_write_is_held_until_it_finishes():
     await asyncio.gather(*unit._pushes)
     await asyncio.sleep(0)
     assert sent == [{'s/Mode': 3}] and unit._pushes == set()
+
+
+async def test_a_listener_keeps_its_settings_and_a_unit_registered_again_drops_the_old_remote(caplog):
+    proxy = make_proxy()
+
+    async def fake_push(unit, values):
+        pass
+    proxy._push = fake_push
+    first, other, again = uuid4(), uuid4(), uuid4()
+
+    async def call(endpoint, message, remote):
+        reply = await endpoint.__wrapped__(proxy, SimpleNamespace(remote_id=remote), json.dumps(message).encode('utf8'))
+        return json.loads(reply)
+    try:
+        reply = await call(proxy.register_device_endpoint, {'role': 'slave', 'bind_host': '127.0.0.1', 'port': 0,
+                                                            'unit_id': 7, 'tables': TABLES}, first)
+        key, port = reply['result']['server'], reply['result']['port']
+        with caplog.at_level('WARNING'):
+            reply = await call(proxy.register_device_endpoint, {'role': 'slave', 'bind_host': '127.0.0.1', 'port': 0,
+                                                                'unit_id': 2, 'client_auth': True, 'tables': {}}, other)
+        assert reply['error'] == {} and 'unit 2 registers with client_auth=True (in use: None)' in caplog.text
+        assert proxy.listeners[key].client_auth is False, 'the listener keeps the settings it was opened with'
+
+        reply = await call(proxy.register_device_endpoint, {'role': 'slave', 'bind_host': '127.0.0.1', 'port': 0,
+                                                            'unit_id': 7, 'tables': TABLES}, again)
+        assert first not in proxy.remotes and proxy.remotes[again] == (key, 7)
+        reply = await call(proxy.close_remote_endpoint, {}, first)
+        assert reply['result'] == {'closed': False} and 7 in proxy.listeners[key].units, 'the old id cannot close it'
+    finally:
+        await proxy.stop()

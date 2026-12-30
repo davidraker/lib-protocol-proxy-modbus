@@ -240,3 +240,50 @@ def test_remote_id_in_the_header_identifies_the_client_and_unit(monkeypatch):
         reply = await call(proxy, 'REGISTER_DEVICE', remote=None, device_address='10.0.0.4', device_type='tcp', port=502)
         assert 'remote id' in reply['error']['device']
     asyncio.run(main())
+
+
+def test_units_sharing_a_connection_and_registering_again(monkeypatch, caplog):
+    """One connection per gateway keeps the settings it was opened with; a different unit's other settings are warned
+    about. A unit registered again under a new remote id is no longer reached by the old one, and the connection
+    closes with the last remote that uses it."""
+    async def main():
+        proxy = make_proxy()
+        closed = []
+
+        class FakeClient:
+            def configure_registers(self, tables, **kwargs):
+                return {}
+
+            def close(self):
+                closed.append(self)
+
+        made = []
+
+        async def create(device_address, transport_protocol, **kwargs):
+            made.append(kwargs)
+            return FakeClient()
+        from protocol_proxy.protocol.modbus import modbus_proxy
+        monkeypatch.setattr(modbus_proxy.ModbusClient, 'create', staticmethod(create))
+        gateway = dict(device_address='10.0.0.4', device_type='tcp', port=502)
+        a, b, a_again = uuid4(), uuid4(), uuid4()
+        await call(proxy, 'REGISTER_DEVICE', remote=a, **gateway, unit_id=3, timeout=3)
+        with caplog.at_level('WARNING'):
+            reply = await call(proxy, 'REGISTER_DEVICE', remote=b, **gateway, unit_id=4, timeout=5)
+        assert reply['error'] == {} and len(made) == 1 and made[0]['timeout'] == 3, 'the connection is not replaced'
+        assert 'unit 4 registers with timeout=5 (in use: 3)' in caplog.text and 'shared with units [3]' in caplog.text
+        caplog.clear()
+
+        with caplog.at_level('WARNING'):
+            await call(proxy, 'REGISTER_DEVICE', remote=a_again, **gateway, unit_id=3, timeout=3)
+        assert caplog.text == '', 'the same settings again: no warning'
+        assert a not in proxy.remotes and proxy.remotes[a_again] == ('tcp:10.0.0.4:502', 3)
+        close = proxy.close_remote_endpoint.__wrapped__
+        reply = json.loads(await close(proxy, SimpleNamespace(remote_id=a), b'{}'))
+        assert reply['result'] == {'closed': False}, 'the old remote id no longer reaches the unit'
+
+        reply = json.loads(await close(proxy, SimpleNamespace(remote_id=b), b'{}'))
+        assert reply['result'] == {'closed': True} and closed == [] and 'tcp:10.0.0.4:502' in proxy.clients
+        reply = json.loads(await close(proxy, SimpleNamespace(remote_id=a_again), b'{}'))
+        assert reply['result'] == {'closed': True} and len(closed) == 1 and proxy.clients == {}
+        assert proxy.client_options == {}
+    asyncio.run(main())
