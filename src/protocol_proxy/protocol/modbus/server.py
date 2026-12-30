@@ -83,6 +83,7 @@ class ServedUnit:
         self.values: dict[str, Any] = {}             # the last value stored or accepted, by topic
         self.seeded = 0
         self._own_write = False
+        self._pushes: set[asyncio.Task] = set()      # pushes in flight, held so none is collected mid-send
 
     # ---- configuration ------------------------------------------------------------------------------------------
     def configure_points(self, tables: dict[str, list[dict]]) -> dict:
@@ -238,8 +239,14 @@ class ServedUnit:
         if not affected or any(a not in covered for a in range(address, address + len(values))):
             _log.info(f'unit {self.unit_id}: refusing a write to unregistered {table} address {address}+{len(values)}.')
             return ExcCodes.ILLEGAL_ADDRESS
-        asyncio.get_running_loop().call_soon(lambda: asyncio.ensure_future(self._after_write(table, affected)))
+        # After pymodbus has applied the write: this runs before it, so the read-back must wait a loop turn.
+        asyncio.get_running_loop().call_soon(self._start_after_write, table, affected)
         return None
+
+    def _start_after_write(self, table: str, specs: list[RegisterSpec]) -> None:
+        task = asyncio.get_running_loop().create_task(self._after_write(table, specs))
+        self._pushes.add(task)
+        task.add_done_callback(self._pushes.discard)
 
     async def _after_write(self, table: str, specs: list[RegisterSpec]):
         values = {}

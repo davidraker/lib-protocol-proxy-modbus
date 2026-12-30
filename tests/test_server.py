@@ -387,3 +387,25 @@ async def test_proxy_serves_and_closes_units():
     assert reply['result'] == {'closed': True} and set(listener.units) == {7} and listener.server is not None
     reply = await call(proxy.close_remote_endpoint, {})
     assert reply['result'] == {'closed': True} and proxy.listeners == {} and listener.server is None and remote not in proxy.remotes
+
+
+async def test_a_push_after_a_master_write_is_held_until_it_finishes():
+    """The event loop keeps only weak references to tasks; a unit holds its read-back pushes until they are sent."""
+    release = asyncio.Event()
+    sent = []
+
+    async def slow_push(values):
+        await release.wait()
+        sent.append(values)
+
+    unit = ServedUnit(7, push=slow_push)
+
+    async def after_write(table, specs):
+        await unit.push({'s/Mode': 3})
+    unit._after_write = after_write
+    unit._start_after_write('holding', [])
+    assert len(unit._pushes) == 1
+    release.set()
+    await asyncio.gather(*unit._pushes)
+    await asyncio.sleep(0)
+    assert sent == [{'s/Mode': 3}] and unit._pushes == set()

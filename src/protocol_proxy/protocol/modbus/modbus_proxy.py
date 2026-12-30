@@ -50,7 +50,7 @@ class ModbusProxy(AsyncioProtocolProxy):
         # share one client when they sit behind the same gateway connection. A served unit's key is its listener's
         # ('served:...').
         self.remotes: dict[UUID, tuple[str, int]] = {}
-        self.loop = asyncio.get_event_loop()
+        self._background: set[asyncio.Task] = set()        # tasks in flight, held so none is collected early
 
         for name in ('REGISTER_REMOTE', 'REGISTER_DEVICE'):
             self.register_callback(self.register_device_endpoint, name, provides_response=True, timeout=callback_timeout)
@@ -165,7 +165,9 @@ class ModbusProxy(AsyncioProtocolProxy):
             return serialize({'results': {}, 'errors': {'device': str(e)}})
         self.listeners[key] = listener
         self.remotes[remote_id] = (key, unit_id)
-        self.loop.create_task(unit.push_all())
+        task = self.loop.create_task(unit.push_all())     # the platform gets everything the unit holds
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
         return serialize({'results': {'server': key, 'unit_id': unit_id, 'configured': configured, 'seeded': unit.seeded,
                                       'port': listener.bound_port}, 'errors': {}})
 
