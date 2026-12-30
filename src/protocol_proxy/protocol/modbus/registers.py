@@ -214,13 +214,15 @@ class RegisterSpec:
         Strings are converted to the type the data type needs ('7' -> 7, '1.5' -> 1.5, 'true' -> True), since
         callers such as command-line tools deliver values as text. A fractional number for an integer data type, given
         as a number or as text, is rounded to the nearest integer, halves away from zero. A value outside the data
-        type's range raises ValueError.
+        type's range raises ValueError. A bit (a coil, a bits field or a register declared bool) takes True or False,
+        0 or 1, or their text; anything else, NaN included, raises ValueError. A number register refuses True and
+        False: a registry that means one as a number says so with a Transform.
         """
         if self.is_pad:
             raise ValueError(f"Pad registers at {self.address} cannot be written.")
         value = self._coerce(value, bit_table)
         if bit_table:
-            bits = [bool(v) for v in value] if isinstance(value, (list, tuple)) else [bool(value)]
+            bits = [self._bit(v) for v in value] if isinstance(value, (list, tuple)) else [self._bit(value)]
             if len(bits) != self.count:
                 raise ValueError(f"Address {self.address} holds {self.count} coils, received {len(bits)} values")
             return bits
@@ -231,10 +233,12 @@ class RegisterSpec:
             if self.word_order == 'little':
                 registers.reverse()
         elif self.boolean and not bit_table:
-            registers = [1 if value else 0]
+            registers = [1 if self._bit(value) else 0]
         else:
-            if self.data_type is DATATYPE.BITS and not isinstance(value, list):
-                value = list(value)
+            if self.data_type is DATATYPE.BITS:
+                value = [self._bit(v) for v in (value if isinstance(value, (list, tuple)) else list(value))]
+            else:
+                self._refuse_booleans(value)
             value = self._integral(value)
             try:
                 registers = ModbusClientMixin.convert_to_registers(value, self.data_type, self.word_order)
@@ -254,6 +258,20 @@ class RegisterSpec:
     #: the nearest one.
     _INTEGER_TYPES = frozenset(name for name in ('INT16', 'UINT16', 'INT32', 'UINT32', 'INT64', 'UINT64')
                                if hasattr(DATATYPE, name))
+
+    def _bit(self, value: Any) -> bool:
+        """A bit from True or False, or the number 0 or 1 (text is already coerced)."""
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)) and value in (0, 1):
+            return bool(value)
+        raise ValueError(f"{value!r} is not a bit (True, False, 0 or 1) for the register at {self.address}")
+
+    def _refuse_booleans(self, value: Any) -> None:
+        values = value if isinstance(value, (list, tuple)) else [value]
+        if any(isinstance(v, bool) for v in values):
+            raise ValueError(f"A boolean is not a number for the {self.data_type.name} register at {self.address}; "
+                             "a Transform can convert one")
 
     def _integral(self, value: Any) -> Any:
         if self.data_type.name not in self._INTEGER_TYPES:

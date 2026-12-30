@@ -128,6 +128,28 @@ class TestRegisterSpec:
         with pytest.raises(ValueError, match='holds 3 coils'):
             multi.encode([True], bit_table=True)
 
+    def test_bits_take_only_booleans_zero_and_one(self):
+        coil = RegisterSpec(7, 'bool')
+        for value, expected in ((True, [True]), (0, [False]), (1.0, [True]), ('off', [False])):
+            assert coil.encode(value, bit_table=True) == expected, value
+        for value in (float('nan'), float('inf'), 0.5, 2, -1):
+            with pytest.raises(ValueError, match='is not a bit'):
+                coil.encode(value, bit_table=True)
+        with pytest.raises(ValueError, match='is not a bit'):
+            RegisterSpec(7, 'bool', count=2).encode([1, 2], bit_table=True)
+        with pytest.raises(ValueError, match='is not a bit'):
+            RegisterSpec(10, 'bool').encode(float('nan'), bit_table=False)          # a bool held in a register
+        assert RegisterSpec(10, 'bool').encode(0, bit_table=False) == [0]
+
+    def test_number_registers_refuse_booleans(self):
+        for data_type in ('uint16', 'int32', '>f', 'uint16[2]'):
+            value = [True, 1] if data_type.endswith(']') else True
+            with pytest.raises(ValueError, match='A boolean is not a number'):
+                RegisterSpec(1, data_type).encode(value, bit_table=False)
+        with pytest.raises(ValueError, match='is not a number'):
+            RegisterSpec(1, 'uint16').encode('true', bit_table=False)               # as text too
+        assert RegisterSpec(1, 'uint16').encode(1, bit_table=False) == [1]
+
     def test_non_bits_type_rejected_on_coil_table(self):
         with pytest.raises(ValueError, match='only hold BITS'):
             RegisterSpec(7, 'uint16').decode([1], bit_table=True)
